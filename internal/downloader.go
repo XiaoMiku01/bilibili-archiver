@@ -2,7 +2,9 @@ package internal
 
 import (
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -242,8 +244,14 @@ func (dm *DownloaderManager) download(durl DownloadUrls, filePath string) error 
 	fileSize, rcode, urlOk := dm.TestUrl(durl.Url)
 	fileSize2, rcode2, backupUrlOk := dm.TestUrl(durl.BackupUrl)
 	fileBaseName := filepath.Base(filePath)
-	if !urlOk && !backupUrlOk && fileSize != fileSize2 {
+	if !urlOk && !backupUrlOk {
 		return fmt.Errorf("无效的下载链接: %s Code : %d/%d", fileBaseName, rcode, rcode2)
+	}
+	if !urlOk && backupUrlOk {
+		fileSize = fileSize2
+	}
+	if fileSize <= 0 {
+		return fmt.Errorf("无效的文件大小(%d): %s", fileSize, fileBaseName)
 	}
 
 	if err := dm.CheckPath(filePath); err != nil {
@@ -297,35 +305,8 @@ func (dm *DownloaderManager) download(durl DownloadUrls, filePath string) error 
 		wg.Add(1)
 		go func(start, end int64, dURL string) {
 			defer wg.Done()
-
-			var resp *resty.Response
-			var err error
-			maxRetries := 3
-			resp, err = restyClient.R().
-				SetHeader("Referer", "https://www.bilibili.com/").
-				SetHeader("Range", fmt.Sprintf("bytes=%d-%d", start, end)).
-				SetDoNotParseResponse(true).
-				Get(dURL)
-			if err != nil {
-				errChan <- fmt.Errorf("分块下载失败(已重试%d次): %s, %v", maxRetries, fileBaseName, err)
-				return
-			}
-
-			defer resp.RawBody().Close()
-			buf := make([]byte, 1024*1024)
-			offset := start
-			for {
-				n, err := resp.RawBody().Read(buf)
-				if n > 0 {
-					if _, err = f.WriteAt(buf[:n], offset); err != nil {
-						errChan <- err
-						break
-					}
-					offset += int64(n)
-				}
-				if err != nil {
-					break
-				}
+			if err := downloadChunkWithRetry(restyClient, dURL, f, start, end, fileSize, fileBaseName, 3); err != nil {
+				errChan <- err
 			}
 		}(start, end, url)
 	}
@@ -336,11 +317,10 @@ func (dm *DownloaderManager) download(durl DownloadUrls, filePath string) error 
 		close(errChan)
 	}()
 
-	// 检查是否有错误
+	// 消费完所有错误通道，确保所有写入协程已退出后再关闭文件
 	for err := range errChan {
-		if err != nil {
+		if err != nil && downloadErr == nil {
 			downloadErr = err
-			break
 		}
 	}
 
@@ -349,6 +329,76 @@ func (dm *DownloaderManager) download(durl DownloadUrls, filePath string) error 
 	}
 	log.Debug().Msgf("下载完成: %s", fileBaseName)
 	return nil
+}
+
+
+func downloadChunkWithRetry(restyClient *resty.Client, dURL string, f *os.File, start, end, fileSize int64, fileBaseName string, maxRetries int) error {
+	expectedEnd := end + 1
+	var lastErr error
+	buf := make([]byte, 1024*1024)
+
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
+		}
+		resp, err := restyClient.R().
+			SetHeader("Referer", "https://www.bilibili.com/").
+			SetHeader("Range", fmt.Sprintf("bytes=%d-%d", start, end)).
+			SetDoNotParseResponse(true).
+			Get(dURL)
+		if err != nil {
+			lastErr = fmt.Errorf("分块下载请求失败(%d-%d): %s, %w", start, end, fileBaseName, err)
+			continue
+		}
+
+		status := resp.StatusCode()
+		validStatus := status == http.StatusPartialContent || (status == http.StatusOK && start == 0 && end == fileSize-1)
+		if !validStatus {
+			resp.RawBody().Close()
+			lastErr = fmt.Errorf("分块下载返回异常状态码 %d (%d-%d): %s", status, start, end, fileBaseName)
+			continue
+		}
+
+		offset := start
+		var readErr error
+		for {
+			n, rerr := resp.RawBody().Read(buf)
+			if n > 0 {
+				if offset+int64(n) > expectedEnd {
+					n = int(expectedEnd - offset)
+				}
+				if n > 0 {
+					if _, werr := f.WriteAt(buf[:n], offset); werr != nil {
+						resp.RawBody().Close()
+						return werr
+					}
+					offset += int64(n)
+				}
+			}
+			if rerr != nil {
+				if rerr != io.EOF {
+					readErr = rerr
+				}
+				break
+			}
+			if offset >= expectedEnd {
+				break
+			}
+		}
+		resp.RawBody().Close()
+
+		if readErr != nil {
+			lastErr = fmt.Errorf("分块读取失败(%d-%d, 已写 %d/%d): %s, %w", start, end, offset-start, expectedEnd-start, fileBaseName, readErr)
+			continue
+		}
+		if offset != expectedEnd {
+			lastErr = fmt.Errorf("分块数据不完整(%d-%d, 期望 %d 字节, 实际 %d 字节): %s", start, end, expectedEnd-start, offset-start, fileBaseName)
+			continue
+		}
+		return nil
+	}
+
+	return fmt.Errorf("分块下载失败(已重试%d次): %w", maxRetries, lastErr)
 }
 
 func (dm *DownloaderManager) merge(videoPath, audioPath, outPath string) error {
